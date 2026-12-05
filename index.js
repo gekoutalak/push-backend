@@ -164,26 +164,33 @@ function normalizeRole(role) {
     switch (value) {
         case "╬▒╬╕╬╗╬╖╧Ε╬χ╧Γ":
         case "╬▒╬╕╬╗╬χ╧Ε╧Β╬╣╬▒":
+        case "αθλητής":
+        case "αθλήτρια":
         case "athlete":
             return "athlete";
 
         case "╬│╬┐╬╜╬φ╬▒╧Γ":
+        case "γονέας":
         case "parent":
             return "parent";
 
         case "╧Α╧Β╬┐╧Α╬┐╬╜╬╖╧Ε╬χ╧Γ":
+        case "προπονητής":
         case "coach":
             return "coach";
 
         case "╬φ╧Η╬┐╧Β╬┐╧Γ":
+        case "έφορος":
         case "eforos":
             return "eforos";
 
         case "╬┤╬╣╬▒╧Θ╬╡╬╣╧Β╬╣╧Δ╧Ε╬χ╧Γ":
+        case "διαχειριστής":
         case "admin":
             return "admin";
 
         case "╬╡╧Α╬╣╧Δ╬║╬φ╧Α╧Ε╬╖╧Γ":
+        case "επισκέπτης":
         case "visitor":
         case "guest":
             return "visitor";
@@ -628,6 +635,7 @@ async function requireAdmin(
 
 app.post(
     "/send-notification",
+    requireStaff,
     async (req, res) => {
         const {
             title,
@@ -650,6 +658,23 @@ app.post(
                     error:
                         "╬δ╬╡╬ψ╧Α╬┐╧Ζ╬╜ ╧Α╬╡╬┤╬ψ╬▒ ╬χ ╬╗╬υ╬╕╬┐╧Γ ╬╝╬┐╧Β╧Η╬χ.",
                 });
+        }
+
+        if (
+            categories !== undefined &&
+            (
+                !Array.isArray(categories) ||
+                categories.some(
+                    (category) =>
+                        typeof category !== "string" ||
+                        category.trim().length === 0
+                )
+            )
+        ) {
+            return res.status(400).json({
+                success: false,
+                error: "Invalid categories filter.",
+            });
         }
 
         try {
