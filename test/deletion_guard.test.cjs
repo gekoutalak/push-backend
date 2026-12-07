@@ -1,0 +1,108 @@
+// Execute the actual Express handlers against a local, transactional fake.
+// This is an offline behavior test, not a Firestore emulator integration test.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const source = fs.readFileSync(path.join(__dirname,'..','index.js'),'utf8');
+const dateMillis = Date.UTC(2026,11,7,16,30);
+const timestamp = (ms = dateMillis) => ({toMillis: () => ms});
+function fixture(extra = {}, options = {}) {
+  const data = new Map(Object.entries({
+    'users/admin':{role:'Διαχειριστής',status:'active'},
+    'users/coach':{role:'Προπονητής',status:'active'},
+    'users/athlete':{role:'Αθλητής',status:'active'},
+    'users/pending':{role:'Προπονητής',status:'pending'},
+    'users/conflict':{role:'Αθλητής',normalizedRole:'admin',status:'active'},
+    'users/target':{role:'Αθλητής',status:'active'},
+    'users/parent':{role:'Γονέας',linkedAthletes:['target'],children:['target']},
+    'deviceTokens/target':{token:'fake'},
+    'trainings/t1':{category:'Κ18',dateTime:timestamp()},
+    'trainings/t2':{category:'Κ18',dateTime:timestamp(dateMillis+86400000)},
+    'matches/m1':{category:'Κ20',date:timestamp()},
+    ...extra,
+  }));
+  const routes = new Map();
+  const deletedAuth = [];
+  let counter = 0;
+  const collection = p => ({kind:'query',path:p, doc:id => ref(`${p}/${id || `new-${++counter}`}`),limit(n){return {...this,limitCount:n};}});
+  const ref = p => ({kind:'doc',path:p,id:p.split('/').at(-1),collection:n=>collection(`${p}/${n}`),get:async()=>snapshot(p)});
+  const snapshot = p => ({id:p.split('/').at(-1),ref:ref(p),exists:data.has(p),data:()=>data.get(p)});
+  function read(q) {
+    if(q.kind==='doc') return snapshot(q.path);
+    let keys = [...data.keys()].filter(p=>q.kind==='group' ? p.split('/').at(-2)===q.path : p.startsWith(`${q.path}/`) && p.split('/').length===q.path.split('/').length+1);
+    if(q.limitCount) keys=keys.slice(0,q.limitCount);
+    const docs=keys.map(snapshot);
+    return {docs,empty:docs.length===0};
+  }
+  const db = {collection,collectionGroup:n=>({kind:'group',path:n}),async runTransaction(fn){
+    const writes=[];
+    const tx={get:async q=>read(q),delete:r=>writes.push(()=>data.delete(r.path)),set:(r,d)=>writes.push(()=>data.set(r.path,d)),update:(r,d)=>writes.push(()=>data.set(r.path,{...data.get(r.path),...d}))};
+    const result=await fn(tx);
+    for(const write of writes) write();
+    return result;
+  }};
+  const firestore=()=>db;
+  firestore.FieldValue={serverTimestamp:()=>timestamp()};
+  const app={use(){},get(){},post(url,...handlers){routes.set(url,handlers);},listen(){}};
+  const mocks={express:()=>app,'body-parser':{json:()=>()=>{}},'firebase-admin':{credential:{cert:()=>({})},initializeApp(){},firestore,auth:()=>({verifyIdToken:async uid=>({uid}),deleteUser:async uid=>{if(options.authFailure) throw Object.assign(Error('failed'),{code:'auth/internal-error'});deletedAuth.push(uid);}})},googleapis:{google:{}},'node-fetch':()=>{throw Error('Network forbidden');}};
+  vm.runInNewContext(source,{require:n=>{if(!Object.hasOwn(mocks,n))throw Error(n);return mocks[n];},process:{env:{SERVICE_ACCOUNT_KEY:'{}'}},console:{log(){},error(){}}});
+  async function invoke(url,body,uid='admin'){
+    const handlers=routes.get(url);let code=200,response,nextPromise;
+    const req={body,headers:{authorization:`Bearer ${uid}`}};
+    const res={status(n){code=n;return this;},json(v){response=v;return this;}};
+    async function run(i){await handlers[i](req,res,()=>{nextPromise=run(i+1);return nextPromise;});}
+    await run(0);if(nextPromise)await nextPromise;
+    return {code,response};
+  }
+  return {data,deletedAuth,invoke};
+}
+const record=(id,date=dateMillis,category='Κ18')=>({id,dateMillis:date,updatedAtMillis:null,createdAtMillis:null,category});
+const schedule=(h,records,uid='admin',collection='trainings')=>h.invoke('/delete-schedule',{collection,records},uid);
+test('safe training deletes through transaction and creates audit record',async()=>{
+  const h=fixture();assert.equal((await schedule(h,[record('t1')],'coach')).code,200);
+  assert.equal(h.data.has('trainings/t1'),false);assert.equal(h.data.has('trainings/t2'),true);
+  assert.equal([...h.data.keys()].filter(k=>k.startsWith('audit_logs/')).length,1);
+});
+test('one linked training blocks entire selection and leaves all data',async()=>{
+  const h=fixture({'attendance/a':{trainingId:'t1',athleteId:'athlete'}});
+  assert.equal((await schedule(h,[record('t1'),record('t2',dateMillis+86400000)])).code,409);
+  assert.equal(h.data.has('trainings/t1'),true);assert.equal(h.data.has('trainings/t2'),true);
+  assert.equal([...h.data.keys()].filter(k=>k.startsWith('audit_logs/')).length,0);
+});
+test('legacy dated or undated records conservatively block deletion',async()=>{
+  for(const entry of [{date:timestamp()},{}]){
+    const h=fixture({'attendance_sessions/legacy':entry});
+    assert.equal((await schedule(h,[record('t1')])).code,409);assert.equal(h.data.has('trainings/t1'),true);
+  }
+});
+test('match with closed request or orphan response cannot be deleted',async()=>{
+  for(const extra of [{'match_availability_requests/m1':{active:false}},{'match_availability_requests/m1/responses/athlete':{status:'yes'}}]){
+    const h=fixture(extra);assert.equal((await schedule(h,[record('m1',dateMillis,'Κ20')],'admin','matches')).code,409);
+    assert.equal(h.data.has('matches/m1'),true);
+  }
+});
+test('stale selection and nonstaff or inactive/conflicting roles fail closed',async()=>{
+  const h=fixture();assert.equal((await schedule(h,[record('t1',dateMillis-1)])).code,409);
+  for(const uid of ['athlete','pending','conflict']) assert.equal((await schedule(h,[record('t1')],uid)).code,403);
+  assert.equal(h.data.has('trainings/t1'),true);
+});
+test('user with payment, attendance, QR or orphan match response is protected',async()=>{
+  for(const extra of [{'payments/p':{athleteIds:['target']}},{'attendance/a':{athleteId:'target'}},{'attendance_sessions/s':{eligibleAthleteIds:['target']}},{'match_availability_requests/m/responses/target':{status:'yes'}}]){
+    const h=fixture(extra);assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,409);
+    assert.equal(h.data.has('users/target'),true);assert.equal(h.deletedAuth.length,0);
+  }
+});
+test('only admin deletes unlinked account, token and parent links',async()=>{
+  const h=fixture();assert.equal((await h.invoke('/delete-user',{uid:'target'},'coach')).code,403);
+  assert.equal((await h.invoke('/delete-user',{uid:'admin'})).code,400);
+  assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,200);
+  assert.equal(h.data.has('users/target'),false);assert.equal(h.data.has('deviceTokens/target'),false);
+  assert.equal(h.data.get('users/parent').linkedAthletes.length,0);assert.equal(h.data.get('users/parent').children.length,0);
+  assert.equal(h.deletedAuth.join(','),'target');
+});
+test('Auth partial failure is explicit, never reported as success',async()=>{
+  const h=fixture({}, {authFailure:true});const result=await h.invoke('/delete-user',{uid:'target'});
+  assert.equal(result.code,503);assert.equal(result.response.success,false);assert.equal(h.data.has('users/target'),false);
+});

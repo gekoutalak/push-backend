@@ -464,6 +464,23 @@ async function sendFcmMessage({
 // ΏθΦΡ VERIFY FIREBASE USER
 // ============================================================
 
+// Keep backend authorization aligned with Firestore: legacy missing status is
+// allowed, pending/rejected and conflicting roles fail closed.
+function approvedRecordRole(data) {
+    if (!data || !['', 'active'].includes(data.status === undefined ? '' : data.status)) return '';
+    const roles = ['admin','eforos','coach','athlete','parent','visitor','pending'];
+    const roleMap = new Map([
+        ['Διαχειριστής','admin'],['admin','admin'],['Έφορος','eforos'],['eforos','eforos'],
+        ['Προπονητής','coach'],['coach','coach'],['Αθλητής','athlete'],['Αθλήτρια','athlete'],['athlete','athlete'],
+        ['Γονέας','parent'],['parent','parent'],['Επισκέπτης','visitor'],['visitor','visitor'],['guest','visitor'],['pending','pending']
+    ]);
+    const legacy = roleMap.get(data.role) || '';
+    const normalized = data.normalizedRole === undefined ? '' : data.normalizedRole;
+    if (normalized !== '' && (!roles.includes(normalized) || (roles.includes(legacy) && normalized !== legacy))) return '';
+    const role = normalized || legacy;
+    return roles.includes(role) && role !== 'pending' ? role : '';
+}
+
 async function verifyFirebaseUser(
     req,
     res,
@@ -505,9 +522,7 @@ async function verifyFirebaseUser(
         const decodedToken =
             await admin
                 .auth()
-                .verifyIdToken(
-                    idToken
-                );
+                .verifyIdToken(idToken, true);
 
         const uid =
             decodedToken.uid;
@@ -530,6 +545,10 @@ async function verifyFirebaseUser(
 
         const userData =
             userDoc.data() || {};
+        const role = approvedRecordRole(userData);
+        if (!role || decodedToken.firebase?.sign_in_provider === 'anonymous') {
+            return res.status(403).json({success:false,error:'Ο λογαριασμός δεν έχει ενεργό εγκεκριμένο ρόλο.'});
+        }
 
         req.authUser = {
             uid,
@@ -537,11 +556,7 @@ async function verifyFirebaseUser(
                 decodedToken.email || "",
             data:
                 userData,
-            role:
-                normalizeRole(
-                    userData.normalizedRole ||
-                    userData.role
-                ),
+            role,
         };
 
         next();
@@ -1145,280 +1160,175 @@ app.post(
 // ΏθΩΣ DELETE USER
 // ============================================================
 
-app.post(
-    "/delete-user",
-    requireAdmin,
-    async (req, res) => {
-        try {
-            const targetUid =
-                req.body?.uid
-                    ?.toString()
-                    .trim();
-
-            if (!targetUid) {
-                return res
-                    .status(400)
-                    .json({
-                        success: false,
-                        error:
-                            "╬Φ╬╡╬╜ ╬┤╧Ν╬╕╬╖╬║╬╡ UID ╧Θ╧Β╬χ╧Δ╧Ε╬╖.",
-                    });
-            }
-
-            const requesterUid =
-                req.authUser.uid;
-
-            if (
-                targetUid ===
-                requesterUid
-            ) {
-                return res
-                    .status(400)
-                    .json({
-                        success: false,
-                        error:
-                            "╬Φ╬╡╬╜ ╬╝╧Α╬┐╧Β╬╡╬ψ╧Ε╬╡ ╬╜╬▒ ╬┤╬╣╬▒╬│╧Β╬υ╧Ι╬╡╧Ε╬╡ ╧Ε╬┐╬╜ ╬┤╬╣╬║╧Ν ╧Δ╬▒╧Γ ╬╗╬┐╬│╬▒╧Β╬╣╬▒╧Δ╬╝╧Ν.",
-                    });
-            }
-
-            // =================================================
-            // USER INFO
-            // =================================================
-
-            const targetDoc =
-                await db
-                    .collection("users")
-                    .doc(targetUid)
-                    .get();
-
-            const targetData =
-                targetDoc.exists
-                    ? targetDoc.data() || {}
-                    : {};
-
-            const fullName =
-                `${targetData.firstName || ""} ${targetData.lastName || ""}`
-                    .trim();
-
-            const targetRole =
-                normalizeRole(
-                    targetData.normalizedRole ||
-                    targetData.role
-                );
-
-            // =================================================
-            // REMOVE REFERENCES FROM OTHER USERS
-            // =================================================
-
-            const usersSnapshot =
-                await db
-                    .collection("users")
-                    .get();
-
-            const batch =
-                db.batch();
-
-            for (
-                const userDoc
-                of usersSnapshot.docs
-            ) {
-                if (
-                    userDoc.id ===
-                    targetUid
-                ) {
-                    continue;
-                }
-
-                const data =
-                    userDoc.data() || {};
-
-                const updates = {};
-
-                // -------------------------------
-                // parentIds
-                // -------------------------------
-
-                if (
-                    Array.isArray(
-                        data.parentIds
-                    ) &&
-                    data.parentIds.includes(
-                        targetUid
-                    )
-                ) {
-                    updates.parentIds =
-                        data.parentIds.filter(
-                            (id) =>
-                                id !==
-                                targetUid
-                        );
-                }
-
-                // -------------------------------
-                // children
-                // -------------------------------
-
-                if (
-                    Array.isArray(
-                        data.children
-                    ) &&
-                    data.children.includes(
-                        targetUid
-                    )
-                ) {
-                    updates.children =
-                        data.children.filter(
-                            (id) =>
-                                id !==
-                                targetUid
-                        );
-                }
-
-                // -------------------------------
-                // linkedAthletes
-                // -------------------------------
-
-                if (
-                    Array.isArray(
-                        data.linkedAthletes
-                    ) &&
-                    data.linkedAthletes.includes(
-                        targetUid
-                    )
-                ) {
-                    updates.linkedAthletes =
-                        data.linkedAthletes.filter(
-                            (id) =>
-                                id !==
-                                targetUid
-                        );
-                }
-
-                if (
-                    Object.keys(
-                        updates
-                    ).length >
-                    0
-                ) {
-                    batch.update(
-                        userDoc.ref,
-                        updates
-                    );
-                }
-            }
-
-            // =================================================
-            // DELETE USER FIRESTORE DOC
-            // =================================================
-
-            batch.delete(
-                db
-                    .collection("users")
-                    .doc(targetUid)
-            );
-
-            // =================================================
-            // DELETE DEVICE TOKENS
-            // =================================================
-
-            batch.delete(
-                db
-                    .collection(
-                        "deviceTokens"
-                    )
-                    .doc(targetUid)
-            );
-
-            await batch.commit();
-
-            // =================================================
-            // FIREBASE AUTH
-            // =================================================
-
-            try {
-                await admin
-                    .auth()
-                    .deleteUser(
-                        targetUid
-                    );
-            } catch (error) {
-                // ╬Σ╬╜ ╬φ╧Θ╬╡╬╣ ╬χ╬┤╬╖ ╬┤╬╣╬▒╬│╧Β╬▒╧Η╬╡╬ψ ╬▒╧Α╧Ν Authentication,
-                // ╬╕╬╡╧Κ╧Β╬┐╧Ξ╬╝╬╡ ╧Ε╬╖ ╬┤╬╣╬▒╬┤╬╣╬║╬▒╧Δ╬ψ╬▒ ╬╡╧Α╬╣╧Ε╧Ζ╧Θ╬╖╬╝╬φ╬╜╬╖.
-                if (
-                    error.code !==
-                    "auth/user-not-found"
-                ) {
-                    throw error;
-                }
-            }
-
-            console.log(
-                "========================================"
-            );
-
-            console.log(
-                "ΏθΩΣ USER DELETED"
-            );
-
-            console.log(
-                "UID:",
-                targetUid
-            );
-
-            console.log(
-                "╬Ν╬╜╬┐╬╝╬▒:",
-                fullName
-            );
-
-            console.log(
-                "╬κ╧Ν╬╗╬┐╧Γ:",
-                targetRole
-            );
-
-            console.log(
-                "╬Σ╧Α╧Ν:",
-                requesterUid
-            );
-
-            console.log(
-                "========================================"
-            );
-
-            return res
-                .status(200)
-                .json({
-                    success: true,
-
-                    message:
-                        "╬θ ╧Θ╧Β╬χ╧Δ╧Ε╬╖╧Γ ╬┤╬╣╬▒╬│╧Β╬υ╧Η╬╖╬║╬╡ ╬╡╧Α╬╣╧Ε╧Ζ╧Θ╧Ο╧Γ.",
-
-                    uid:
-                        targetUid,
-
-                    name:
-                        fullName,
-
-                    role:
-                        targetRole,
-                });
-        } catch (error) {
-            console.error(
-                "DELETE USER ERROR:",
-                error
-            );
-
-            return res
-                .status(500)
-                .json({
-                    success: false,
-
-                    error:
-                        error.message ||
-                        "╬Σ╧Α╬┐╧Ε╧Ζ╧Θ╬ψ╬▒ ╬┤╬╣╬▒╬│╧Β╬▒╧Η╬χ╧Γ ╧Θ╧Β╬χ╧Δ╧Ε╬╖.",
-                });
+// All schedule deletions run here through Admin SDK, never direct clients.
+function deletionError(status, message) {
+    return Object.assign(new Error(message), {httpStatus: status});
+}
+function validDocumentId(id) {
+    return typeof id === 'string' && id.length > 0 && id.length <= 512 &&
+        id !== '.' && id !== '..' && !id.includes('/') && !id.includes('\\');
+}
+function timestampMillis(value) {
+    return value && typeof value.toMillis === 'function' ? Math.floor(value.toMillis()) : null;
+}
+function scheduleDate(data, collection) {
+    return collection === 'trainings' ? data.dateTime ?? data.date : data.date ?? data.dateTime;
+}
+function athensDay(value) {
+    const millis = timestampMillis(value);
+    if (millis === null) return null;
+    return new Intl.DateTimeFormat('en-CA', {timeZone:'Europe/Athens',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(millis));
+}
+function expectedScheduleRecord(doc, collection, expected) {
+    const data = doc.data();
+    const date = timestampMillis(scheduleDate(data, collection));
+    return doc.exists && date !== null && date === expected.dateMillis &&
+        timestampMillis(data.updatedAt) === expected.updatedAtMillis &&
+        timestampMillis(data.createdAt) === expected.createdAtMillis &&
+        String(data.category ?? '') === expected.category;
+}
+function protectedScheduleIds(collection, documents, references) {
+    const ids = new Set();
+    const days = new Set();
+    let undatedLegacy = false;
+    const training = collection === 'trainings';
+    for (const reference of references) {
+        const data = reference.data();
+        const id = data[training ? 'trainingId' : 'matchId'];
+        if (typeof id === 'string' && id.trim()) ids.add(id.trim());
+        else if (training) {
+            const day = athensDay(data.trainingDateTime ?? data.date ?? data.dateTime);
+            if (day === null) undatedLegacy = true;
+            else days.add(day);
         }
+        if (!training) ids.add(reference.id);
     }
-);
+    return documents.filter(doc => {
+        const data = doc.data();
+        return ids.has(doc.id) || (!training && data.availabilityRequestActive === true) ||
+            (training && (undatedLegacy || days.has(athensDay(scheduleDate(data, collection)))));
+    }).map(doc => doc.id);
+}
+async function assertDeletionActor(tx, uid, allowedRoles) {
+    const actor = await tx.get(db.collection('users').doc(uid));
+    const data = actor.data();
+    if (!actor.exists || !allowedRoles.includes(approvedRecordRole(data))) {
+        throw deletionError(403, 'Δεν έχετε πλέον δικαίωμα διαγραφής.');
+    }
+    return data;
+}
+function sendDeletionError(res, error) {
+    if (!error.httpStatus) console.error('GUARDED DELETE ERROR:', error.code || error.name);
+    return res.status(error.httpStatus || 500).json({success:false,
+        error:error.httpStatus ? error.message : 'Η διαγραφή δεν επιβεβαιώθηκε. Ελέγξτε την κατάσταση πριν επαναλάβετε.'});
+}
+app.post('/delete-schedule', requireStaff, async (req, res) => {
+    const collection = req.body?.collection;
+    const records = req.body?.records;
+    if (!['trainings','matches'].includes(collection) || !Array.isArray(records) ||
+        records.length < 1 || records.length > 50 || records.some(record => !record ||
+            !validDocumentId(record.id) || !Number.isSafeInteger(record.dateMillis) ||
+            !(record.updatedAtMillis === null || Number.isSafeInteger(record.updatedAtMillis)) ||
+            !(record.createdAtMillis === null || Number.isSafeInteger(record.createdAtMillis)) ||
+            typeof record.category !== 'string') || new Set(records.map(record => record.id)).size !== records.length) {
+        return res.status(400).json({success:false,error:'Μη έγκυρη επιλογή διαγραφής.'});
+    }
+    try {
+        await db.runTransaction(async tx => {
+            const actor = await assertDeletionActor(tx, req.authUser.uid, ['admin','eforos','coach']);
+            const docs = await Promise.all(records.map(record => tx.get(db.collection(collection).doc(record.id))));
+            if (docs.some((doc, index) => !doc.exists || !expectedScheduleRecord(doc, collection, records[index]))) {
+                throw deletionError(409, 'Το πρόγραμμα άλλαξε. Κάντε νέα αναζήτηση.');
+            }
+            const names = collection === 'trainings' ? ['attendance','attendance_sessions'] : ['match_availability_requests'];
+            const snapshots = await Promise.all(names.map(name => tx.get(db.collection(name))));
+            const references = snapshots.flatMap(snapshot => snapshot.docs);
+            const blocked = protectedScheduleIds(collection, docs, references);
+            // Old code could delete a request but leave its response subcollection.
+            if (collection === 'matches') {
+                const responses = await Promise.all(docs.map(doc => tx.get(db.collection('match_availability_requests').doc(doc.id).collection('responses').limit(1))));
+                responses.forEach((snapshot, index) => {if (!snapshot.empty) blocked.push(docs[index].id);});
+            }
+            if (blocked.length) throw deletionError(409, 'Βρέθηκαν συνδεδεμένες παρουσίες, QR ή αιτήματα συμμετοχής. Δεν διαγράφηκε καμία εγγραφή της επιλογής.');
+            for (const doc of docs) {
+                const data = doc.data();
+                tx.delete(doc.ref);
+                tx.set(db.collection('audit_logs').doc(), {
+                    actorUid:req.authUser.uid, actorRole:approvedRecordRole(actor),
+                    actorName:String(actor.fullName || `${actor.firstName || ''} ${actor.lastName || ''}`.trim() || 'Στέλεχος'),
+                    action:'delete', entityType:collection === 'trainings' ? 'training' : 'match', entityId:doc.id,
+                    entityName:String(data.title || data.opponent || doc.id),
+                    description:'Διαγραφή προγράμματος μετά από έλεγχο συνδεδεμένων εγγραφών',
+                    before:{category:String(data.category || ''),date:scheduleDate(data,collection)},after:{},changedFields:[],
+                    timestamp:admin.firestore.FieldValue.serverTimestamp()
+                });
+            }
+        });
+        return res.status(200).json({success:true,deleted:records.length});
+    } catch (error) { return sendDeletionError(res,error); }
+});
+
+// A historical reference makes account deletion unsafe. Parent/child links
+// themselves can be detached, but attendance, finance and responses remain.
+function containsUser(data, uid) {
+    if (['athleteId','parentId','userId'].some(key => data[key] === uid) ||
+        data.familyKey === `athlete_${uid}` || data.familyKey === `parent_${uid}`) return true;
+    return ['athleteIds','participantIds','eligibleAthleteIds','eligibleAthletes','targetAthleteIds','targetAthletes'].some(key =>
+        Array.isArray(data[key]) && data[key].some(item => item === uid || (item && typeof item === 'object' &&
+            ['id','uid','athleteId','userId'].some(field => item[field] === uid))));
+}
+app.post('/delete-user', requireAdmin, async (req, res) => {
+    const targetUid = req.body?.uid;
+    const actorUid = req.authUser.uid;
+    if (!validDocumentId(targetUid) || targetUid.length > 128 || targetUid === actorUid) {
+        return res.status(400).json({success:false,error:'Μη έγκυρος χρήστης ή απόπειρα διαγραφής του δικού σας λογαριασμού.'});
+    }
+    try {
+        await db.runTransaction(async tx => {
+            await assertDeletionActor(tx, actorUid, ['admin']);
+            const userRef = db.collection('users').doc(targetUid);
+            const target = await tx.get(userRef);
+            const targetData = target.data() || {};
+            const fullName = String(targetData.fullName || `${targetData.firstName || ''} ${targetData.lastName || ''}`.trim()).trim().toLowerCase();
+            const names = ['attendance','payments','income','attendance_sessions','trainings','match_availability_requests','users'];
+            const snapshots = await Promise.all(names.map(name => tx.get(db.collection(name))));
+            const linked = snapshots.slice(0,-1).some((snapshot,index) => snapshot.docs.some(doc => {
+                const data = doc.data();
+                if (containsUser(data,targetUid)) return true;
+                // Older financial rows may carry a name but no identifier.
+                return ['payments','income'].includes(names[index]) && fullName &&
+                    [data.name,data.athleteName].some(name => typeof name === 'string' && name.trim().toLowerCase() === fullName);
+            }));
+            const responses = await tx.get(db.collectionGroup('responses'));
+            const answered = responses.docs.some(doc => doc.ref.path.startsWith('match_availability_requests/') &&
+                (doc.id === targetUid || containsUser(doc.data(),targetUid)));
+            if (linked || answered) throw deletionError(409,'Ο χρήστης έχει συνδεδεμένο ιστορικό. Η οριστική διαγραφή δεν επιτρέπεται.');
+            const changes = [];
+            for (const doc of snapshots[snapshots.length-1].docs) {
+                if (doc.id === targetUid) continue;
+                const data = doc.data();
+                const updates = {};
+                for (const key of ['parentIds','children','linkedAthletes']) {
+                    if (Array.isArray(data[key]) && data[key].includes(targetUid)) updates[key] = data[key].filter(id => id !== targetUid);
+                }
+                if (Object.keys(updates).length) changes.push({doc,updates});
+            }
+            if (changes.length > 450) throw deletionError(409,'Πάρα πολλές συνδέσεις. Απαιτείται χειροκίνητος έλεγχος.');
+            for (const {doc,updates} of changes) tx.update(doc.ref,updates);
+            tx.delete(userRef);
+            tx.delete(db.collection('deviceTokens').doc(targetUid));
+        });
+        // Auth and Firestore cannot commit in the same transaction. A missing
+        // profile prevents app access; a retry can finish an Auth deletion.
+        try { await admin.auth().deleteUser(targetUid); }
+        catch (error) {
+            if (error.code !== 'auth/user-not-found') {
+                throw deletionError(503,'Το προφίλ αφαιρέθηκε αλλά η διαγραφή Authentication δεν επιβεβαιώθηκε. Απαιτείται έλεγχος διαχειριστή.');
+            }
+        }
+        return res.status(200).json({success:true,uid:targetUid});
+    } catch (error) { return sendDeletionError(res,error); }
+});
 
 // ============================================================
 // ΏθγΑ START SERVER
