@@ -40,6 +40,7 @@ function fixture(extra = {}, options = {}) {
     const writes=[];
     const tx={get:async q=>read(q),delete:r=>writes.push(()=>data.delete(r.path)),set:(r,d)=>writes.push(()=>data.set(r.path,d)),update:(r,d)=>writes.push(()=>data.set(r.path,{...data.get(r.path),...d}))};
     const result=await fn(tx);
+    if(options.transactionFailure) throw Error('Simulated transaction commit failure');
     for(const write of writes) write();
     return result;
   }};
@@ -105,4 +106,61 @@ test('only admin deletes unlinked account, token and parent links',async()=>{
 test('Auth partial failure is explicit, never reported as success',async()=>{
   const h=fixture({}, {authFailure:true});const result=await h.invoke('/delete-user',{uid:'target'});
   assert.equal(result.code,503);assert.equal(result.response.success,false);assert.equal(h.data.has('users/target'),false);
+});
+
+// Package 4: presence is disposable, not protected historical attendance.
+test('account deletion removes only the target presence on both platforms',async()=>{
+  const h=fixture({
+    'user_presence/target':{androidLastSeen:timestamp(),webLastSeen:timestamp()},
+    'user_presence/athlete':{androidLastSeen:timestamp()},
+    'user_presence/admin':{webLastSeen:timestamp()},
+  });
+  const other=h.data.get('user_presence/athlete');
+  const actor=h.data.get('user_presence/admin');
+  assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,200);
+  assert.equal(h.data.has('user_presence/target'),false);
+  assert.equal(h.data.has('users/target'),false);
+  assert.equal(h.data.has('deviceTokens/target'),false);
+  assert.equal(h.data.get('user_presence/athlete'),other);
+  assert.equal(h.data.get('user_presence/admin'),actor);
+  assert.equal(h.deletedAuth.join(','),'target');
+});
+test('protected history and unauthorized deletion preserve presence',async()=>{
+  const h=fixture({'user_presence/target':{webLastSeen:timestamp()},'payments/p':{athleteId:'target'}});
+  const before=h.data.get('user_presence/target');
+  assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,409);
+  assert.equal(h.data.get('user_presence/target'),before);
+  assert.equal(h.data.has('users/target'),true);
+  assert.equal(h.data.has('deviceTokens/target'),true);
+  const clean=fixture({'user_presence/target':before});
+  assert.equal((await clean.invoke('/delete-user',{uid:'target'},'coach')).code,403);
+  assert.equal(clean.data.get('user_presence/target'),before);
+  assert.equal(clean.data.has('users/target'),true);
+  assert.equal(clean.deletedAuth.length,0);
+  assert.equal(h.deletedAuth.length,0);
+});
+test('Firestore transaction failure leaves presence and account intact',async()=>{
+  const h=fixture({'user_presence/target':{androidLastSeen:timestamp()}},{transactionFailure:true});
+  const before=h.data.get('user_presence/target');
+  assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,500);
+  assert.equal(h.data.get('user_presence/target'),before);
+  assert.equal(h.data.has('users/target'),true);
+  assert.equal(h.data.has('deviceTokens/target'),true);
+  assert.equal(h.deletedAuth.length,0);
+});
+test('Auth partial failure removes presence but still reports failure',async()=>{
+  const h=fixture({'user_presence/target':{webLastSeen:timestamp()}},{authFailure:true});
+  const result=await h.invoke('/delete-user',{uid:'target'});
+  assert.equal(result.code,503);
+  assert.equal(result.response.success,false);
+  assert.equal(h.data.has('user_presence/target'),false);
+  assert.equal(h.data.has('users/target'),false);
+  assert.equal(h.deletedAuth.length,0);
+});
+test('retry can clean orphan presence even if user profile is already missing',async()=>{
+  const h=fixture({'user_presence/target':{webLastSeen:timestamp()}});
+  h.data.delete('users/target');
+  assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,200);
+  assert.equal(h.data.has('user_presence/target'),false);
+  assert.equal(h.deletedAuth.join(','),'target');
 });

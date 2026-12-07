@@ -1317,6 +1317,8 @@ app.post('/delete-user', requireAdmin, async (req, res) => {
             for (const {doc,updates} of changes) tx.update(doc.ref,updates);
             tx.delete(userRef);
             tx.delete(db.collection('deviceTokens').doc(targetUid));
+            // Remove activity in the same transaction as the account profile.
+            tx.delete(db.collection('user_presence').doc(targetUid));
         });
         // Auth and Firestore cannot commit in the same transaction. A missing
         // profile prevents app access; a retry can finish an Auth deletion.
