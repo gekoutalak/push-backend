@@ -1291,6 +1291,27 @@ function containsUser(data, uid) {
         Array.isArray(data[key]) && data[key].some(item => item === uid || (item && typeof item === 'object' &&
             ['id','uid','athleteId','userId'].some(field => item[field] === uid))));
 }
+// Account-request endpoints: require an active administrator for each action.
+for (const [path, action] of [
+    ['/account-deletion-inspect','inspect'],
+    ['/account-deletion-execute','execute'],
+    ['/account-deletion-notice','confirmNotice'],
+    ['/account-deletion-external','registerExternal'],
+]) {
+    app.post(path, requireAdmin, async (req, res) => {
+        try {
+            if (process.env.ACCOUNT_DELETION_ENABLED !== 'true') {
+                throw deletionError(503,'Η νέα διαδικασία διαγραφής δεν έχει ενεργοποιηθεί.');
+            }
+            const {makeWorkflow} = require('./account_deletion.cjs');
+            const workflow = makeWorkflow({db, auth:admin.auth(),
+                assertActor:(tx,uid)=>assertDeletionActor(tx,uid,['admin']),
+                serverTimestamp:()=>admin.firestore.FieldValue.serverTimestamp()});
+            const result = await workflow[action](req.body?.uid,req.authUser.uid,req.body?.email);
+            return res.status(200).json({success:true,...result});
+        } catch (error) { return sendDeletionError(res,error); }
+    });
+}
 app.post('/delete-user', requireAdmin, async (req, res) => {
     const targetUid = req.body?.uid;
     const actorUid = req.authUser.uid;
