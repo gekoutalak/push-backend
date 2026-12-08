@@ -128,6 +128,20 @@ admin.initializeApp({
 
 const db = admin.firestore();
 
+// Internal scheduled presence maintenance. Disabled until explicitly configured.
+app.post('/internal/presence-cleanup', async (req, res) => {
+    const { handlePresenceCleanup } = require('./presence_cleanup.cjs');
+    return handlePresenceCleanup(req, res, {
+        db,
+        Timestamp: admin.firestore.Timestamp,
+        FieldValue: admin.firestore.FieldValue,
+        projectId: serviceAccount.project_id,
+        secret: process.env.PRESENCE_CLEANUP_SECRET,
+        enabled: process.env.PRESENCE_CLEANUP_ENABLED,
+        allowDelete: process.env.PRESENCE_CLEANUP_ALLOW_DELETE,
+    });
+});
+
 // ============================================================
 // έζνΎ╕Π WAKE / HEALTH CHECK
 // ============================================================

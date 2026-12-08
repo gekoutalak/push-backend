@@ -1,0 +1,85 @@
+name: Presence retention cleanup
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * *'
+
+permissions: {}
+concurrency:
+  group: ionikos-presence-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      (github.event_name == 'workflow_dispatch' ||
+       vars.PRESENCE_CLEANUP_MODE == 'dry-run' ||
+       vars.PRESENCE_CLEANUP_MODE == 'delete')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Request bounded presence maintenance
+        shell: bash
+        env:
+          CLEANUP_ORIGIN: ${{ vars.PRESENCE_CLEANUP_ORIGIN }}
+          CLEANUP_SECRET: ${{ secrets.PRESENCE_CLEANUP_SECRET }}
+          CLEANUP_MODE: ${{ vars.PRESENCE_CLEANUP_MODE }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # Accept only a bare HTTPS Render origin; never follow redirects.
+          if [[ ! "$CLEANUP_ORIGIN" =~ ^https://[a-z0-9][a-z0-9-]*\.onrender\.com/?$ ]]; then
+            echo 'Missing or invalid Render origin.' >&2
+            exit 1
+          fi
+          if [[ ! "$CLEANUP_SECRET" =~ ^[a-f0-9]{64}$ ]]; then
+            echo 'Missing or invalid maintenance secret.' >&2
+            exit 1
+          fi
+          dry=true
+          if [[ "$TRIGGER" == schedule && "$CLEANUP_MODE" == delete ]]; then
+            dry=false
+          fi
+          origin="${CLEANUP_ORIGIN%/}"
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          for batch in 1 2 3 4 5; do
+            # Retrying the same request is safe: the endpoint is idempotent.
+            if ! curl --silent --show-error --fail --proto '=https' \
+              --connect-timeout 20 --max-time 120 --retry 2 --retry-all-errors \
+              --retry-max-time 240 --output "$response" \
+              --header "Authorization: Bearer $CLEANUP_SECRET" \
+              --header 'Content-Type: application/json' \
+              --data "{\"dryRun\":$dry}" \
+              "$origin/internal/presence-cleanup"; then
+              echo 'Maintenance request failed.' >&2
+              exit 1
+            fi
+            # Never print a raw server response. Validate and print only counts.
+            backlog="$(python3 - "$response" "$dry" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding='utf-8') as f:
+              data = json.load(f)
+          expected = sys.argv[2] == 'true'
+          keys = ('candidates', 'androidFields', 'webFields', 'documents', 'skipped')
+          if (not isinstance(data, dict) or data.get('success') is not True
+              or data.get('dryRun') is not expected
+              or type(data.get('mayHaveMore')) is not bool
+              or any(type(data.get(k)) is not int or data[k] < 0 for k in keys)):
+              sys.exit('Unexpected maintenance response.')
+          print('dryRun=' + str(expected) + ' ' + ' '.join(f'{k}={data[k]}' for k in keys), file=sys.stderr)
+          print('yes' if data['mayHaveMore'] else 'no')
+          PY
+            )"
+            if [[ "$backlog" == no ]]; then
+              exit 0
+            fi
+            if [[ "$dry" == true ]]; then
+              echo 'Dry run found more candidates than one batch can inspect.'
+              exit 0
+            fi
+          done
+          echo 'Maintenance backlog remains after five batches; review and retry.' >&2
+          exit 1
