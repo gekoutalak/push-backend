@@ -1282,15 +1282,6 @@ app.post('/delete-schedule', requireStaff, async (req, res) => {
     } catch (error) { return sendDeletionError(res,error); }
 });
 
-// A historical reference makes account deletion unsafe. Parent/child links
-// themselves can be detached, but attendance, finance and responses remain.
-function containsUser(data, uid) {
-    if (['athleteId','parentId','userId'].some(key => data[key] === uid) ||
-        data.familyKey === `athlete_${uid}` || data.familyKey === `parent_${uid}`) return true;
-    return ['athleteIds','participantIds','eligibleAthleteIds','eligibleAthletes','targetAthleteIds','targetAthletes'].some(key =>
-        Array.isArray(data[key]) && data[key].some(item => item === uid || (item && typeof item === 'object' &&
-            ['id','uid','athleteId','userId'].some(field => item[field] === uid))));
-}
 // Account-request endpoints: require an active administrator for each action.
 for (const [path, action] of [
     ['/account-deletion-inspect','inspect'],
@@ -1319,51 +1310,17 @@ app.post('/delete-user', requireAdmin, async (req, res) => {
         return res.status(400).json({success:false,error:'Μη έγκυρος χρήστης ή απόπειρα διαγραφής του δικού σας λογαριασμού.'});
     }
     try {
-        await db.runTransaction(async tx => {
-            await assertDeletionActor(tx, actorUid, ['admin']);
-            const userRef = db.collection('users').doc(targetUid);
-            const target = await tx.get(userRef);
-            const targetData = target.data() || {};
-            const fullName = String(targetData.fullName || `${targetData.firstName || ''} ${targetData.lastName || ''}`.trim()).trim().toLowerCase();
-            const names = ['attendance','payments','income','attendance_sessions','trainings','match_availability_requests','users'];
-            const snapshots = await Promise.all(names.map(name => tx.get(db.collection(name))));
-            const linked = snapshots.slice(0,-1).some((snapshot,index) => snapshot.docs.some(doc => {
-                const data = doc.data();
-                if (containsUser(data,targetUid)) return true;
-                // Older financial rows may carry a name but no identifier.
-                return ['payments','income'].includes(names[index]) && fullName &&
-                    [data.name,data.athleteName].some(name => typeof name === 'string' && name.trim().toLowerCase() === fullName);
-            }));
-            const responses = await tx.get(db.collectionGroup('responses'));
-            const answered = responses.docs.some(doc => doc.ref.path.startsWith('match_availability_requests/') &&
-                (doc.id === targetUid || containsUser(doc.data(),targetUid)));
-            if (linked || answered) throw deletionError(409,'Ο χρήστης έχει συνδεδεμένο ιστορικό. Η οριστική διαγραφή δεν επιτρέπεται.');
-            const changes = [];
-            for (const doc of snapshots[snapshots.length-1].docs) {
-                if (doc.id === targetUid) continue;
-                const data = doc.data();
-                const updates = {};
-                for (const key of ['parentIds','children','linkedAthletes']) {
-                    if (Array.isArray(data[key]) && data[key].includes(targetUid)) updates[key] = data[key].filter(id => id !== targetUid);
-                }
-                if (Object.keys(updates).length) changes.push({doc,updates});
-            }
-            if (changes.length > 450) throw deletionError(409,'Πάρα πολλές συνδέσεις. Απαιτείται χειροκίνητος έλεγχος.');
-            for (const {doc,updates} of changes) tx.update(doc.ref,updates);
-            tx.delete(userRef);
-            tx.delete(db.collection('deviceTokens').doc(targetUid));
-            // Remove activity in the same transaction as the account profile.
-            tx.delete(db.collection('user_presence').doc(targetUid));
-        });
-        // Auth and Firestore cannot commit in the same transaction. A missing
-        // profile prevents app access; a retry can finish an Auth deletion.
-        try { await admin.auth().deleteUser(targetUid); }
-        catch (error) {
-            if (error.code !== 'auth/user-not-found') {
-                throw deletionError(503,'Το προφίλ αφαιρέθηκε αλλά η διαγραφή Authentication δεν επιβεβαιώθηκε. Απαιτείται έλεγχος διαχειριστή.');
-            }
+        // Do not run until the new Firestore tombstone rules are deployed.
+        if (process.env.ACCOUNT_DELETION_ENABLED !== 'true') {
+            throw deletionError(503,'Η διαγραφή λογαριασμών δεν έχει ενεργοποιηθεί.');
         }
-        return res.status(200).json({success:true,uid:targetUid});
+        const {makeWorkflow} = require('./account_deletion.cjs');
+        const workflow = makeWorkflow({db, auth:admin.auth(),
+            assertActor:(tx,uid)=>assertDeletionActor(tx,uid,['admin']),
+            serverTimestamp:()=>admin.firestore.FieldValue.serverTimestamp()});
+        const result = await workflow.deleteDirect(targetUid,actorUid);
+        if (result.status !== 'completed') throw deletionError(409,'Η διαγραφή δεν επιβεβαιώθηκε.');
+        return res.status(200).json({success:true,uid:targetUid,status:result.status});
     } catch (error) { return sendDeletionError(res,error); }
 });
 

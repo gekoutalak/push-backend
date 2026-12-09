@@ -15,7 +15,7 @@ function fixture(extra = {}, options = {}) {
     'users/athlete':{role:'Αθλητής',status:'active'},
     'users/pending':{role:'Προπονητής',status:'pending'},
     'users/conflict':{role:'Αθλητής',normalizedRole:'admin',status:'active'},
-    'users/target':{role:'Αθλητής',status:'active'},
+    'users/target':{role:'Γονέας',status:'active'},
     'users/parent':{role:'Γονέας',linkedAthletes:['target'],children:['target']},
     'deviceTokens/target':{token:'fake'},
     'trainings/t1':{category:'Κ18',dateTime:timestamp()},
@@ -25,6 +25,7 @@ function fixture(extra = {}, options = {}) {
   }));
   const routes = new Map();
   const deletedAuth = [];
+  const authData = new Map([['target',{email:'target@example.test'}]]);
   let counter = 0;
   const collection = p => ({kind:'query',path:p, doc:id => ref(`${p}/${id || `new-${++counter}`}`),limit(n){return {...this,limitCount:n};}});
   const ref = p => ({kind:'doc',path:p,id:p.split('/').at(-1),collection:n=>collection(`${p}/${n}`),get:async()=>snapshot(p)});
@@ -36,7 +37,7 @@ function fixture(extra = {}, options = {}) {
     const docs=keys.map(snapshot);
     return {docs,empty:docs.length===0};
   }
-  const db = {collection,collectionGroup:n=>({kind:'group',path:n}),async runTransaction(fn){
+  const db = {collection,collectionGroup:n=>({kind:'group',path:n,limit(limitCount){return {...this,limitCount};}}),async runTransaction(fn){
     const writes=[];
     const tx={get:async q=>read(q),delete:r=>writes.push(()=>data.delete(r.path)),set:(r,d)=>writes.push(()=>data.set(r.path,d)),update:(r,d)=>writes.push(()=>data.set(r.path,{...data.get(r.path),...d}))};
     const result=await fn(tx);
@@ -47,8 +48,8 @@ function fixture(extra = {}, options = {}) {
   const firestore=()=>db;
   firestore.FieldValue={serverTimestamp:()=>timestamp()};
   const app={use(){},get(){},post(url,...handlers){routes.set(url,handlers);},listen(){}};
-  const mocks={express:()=>app,'body-parser':{json:()=>()=>{}},'firebase-admin':{credential:{cert:()=>({})},initializeApp(){},firestore,auth:()=>({verifyIdToken:async uid=>({uid}),deleteUser:async uid=>{if(options.authFailure) throw Object.assign(Error('failed'),{code:'auth/internal-error'});deletedAuth.push(uid);}})},googleapis:{google:{}},'node-fetch':()=>{throw Error('Network forbidden');}};
-  vm.runInNewContext(source,{require:n=>{if(!Object.hasOwn(mocks,n))throw Error(n);return mocks[n];},process:{env:{SERVICE_ACCOUNT_KEY:'{}'}},console:{log(){},error(){}}});
+  const mocks={'./account_deletion.cjs':require('../account_deletion.cjs'),express:()=>app,'body-parser':{json:()=>()=>{}},'firebase-admin':{credential:{cert:()=>({})},initializeApp(){},firestore,auth:()=>({verifyIdToken:async uid=>({uid}),getUser:async uid=>{if(!authData.has(uid)) throw Object.assign(Error('missing'),{code:'auth/user-not-found'});return authData.get(uid);},deleteUser:async uid=>{if(options.authFailure) throw Object.assign(Error('failed'),{code:'auth/internal-error'});if(!authData.has(uid)) throw Object.assign(Error('missing'),{code:'auth/user-not-found'});authData.delete(uid);deletedAuth.push(uid);}})},googleapis:{google:{}},'node-fetch':()=>{throw Error('Network forbidden');}};
+  vm.runInNewContext(source,{require:n=>{if(!Object.hasOwn(mocks,n))throw Error(n);return mocks[n];},process:{env:{SERVICE_ACCOUNT_KEY:'{}',ACCOUNT_DELETION_ENABLED:options.disabled?'false':'true'}},console:{log(){},error(){}}});
   async function invoke(url,body,uid='admin'){
     const handlers=routes.get(url);let code=200,response,nextPromise;
     const req={body,headers:{authorization:`Bearer ${uid}`}};
@@ -57,7 +58,7 @@ function fixture(extra = {}, options = {}) {
     await run(0);if(nextPromise)await nextPromise;
     return {code,response};
   }
-  return {data,deletedAuth,invoke};
+  return {data,deletedAuth,authData,invoke};
 }
 const record=(id,date=dateMillis,category='Κ18')=>({id,dateMillis:date,updatedAtMillis:null,createdAtMillis:null,category});
 const schedule=(h,records,uid='admin',collection='trainings')=>h.invoke('/delete-schedule',{collection,records},uid);
@@ -163,4 +164,32 @@ test('retry can clean orphan presence even if user profile is already missing',a
   assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,200);
   assert.equal(h.data.has('user_presence/target'),false);
   assert.equal(h.deletedAuth.join(','),'target');
+});
+
+// Direct endpoint must never bypass the common guard or request tombstone.
+test('direct deletion disabled until rules are ready',async()=>{
+  const h=fixture({}, {disabled:true}); assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,503); assert.ok(h.data.has('users/target'));assert.ok(h.authData.has('target'));
+});
+test('direct deletion protects athlete roster without history',async()=>{
+  const h=fixture({'users/target':{role:'Αθλητής',status:'active'}}); assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,409);assert.ok(h.data.has('users/target'));assert.ok(h.authData.has('target'));
+});
+test('direct deletion preserves an existing user request',async()=>{
+  for(const status of ['pending','in_review','processing','awaiting_notice','completed']){
+    const request={status,email:'target@example.test'}; const h=fixture({'account_deletion_requests/target':request});
+    assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,409);assert.equal(h.data.get('account_deletion_requests/target'),request);assert.ok(h.authData.has('target'));
+  }
+});
+test('direct deletion checks audit and private QR data',async()=>{
+  for(const extra of [{'audit_logs/a':{before:{email:'target@example.test'}}},{'attendance_sessions/a/private/qr':{eligibleAthletes:['target']}}]){
+    const h=fixture(extra);assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,409);assert.ok(h.authData.has('target'));
+  }
+});
+test('direct deletion creates minimal completed tombstone and is idempotent',async()=>{
+  const h=fixture();assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,200);const d=h.data.get('account_deletion_requests/target');assert.equal(d.status,'completed');assert.equal(d.source,'admin_direct');assert.equal(d.email,undefined);assert.equal(d.checkNames,undefined);assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,200);assert.equal(h.deletedAuth.length,1);
+});
+test('direct partial failure retains lock and can be retried',async()=>{
+  const opts={authFailure:true};const h=fixture({},opts);assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,503);assert.equal(h.data.get('account_deletion_requests/target').status,'processing');opts.authFailure=false;assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,200);assert.equal(h.data.get('account_deletion_requests/target').status,'completed');
+});
+test('direct retry detects changed email and new linked history',async()=>{
+  for(const changed of ['email','history']){const opts={authFailure:true};const h=fixture({},opts);assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,503);opts.authFailure=false;if(changed==='email')h.authData.set('target',{email:'changed@example.test'});else h.data.set('payments/new',{parentId:'target'});assert.equal((await h.invoke('/delete-user',{uid:'target'})).code,409);assert.ok(h.authData.has('target'));assert.equal(h.data.get('account_deletion_requests/target').status,'processing');}
 });

@@ -1,5 +1,5 @@
 'use strict';
-// Request-specific workflow. The existing /delete-user guard is independent.
+// Shared guard for account requests and direct administrator deletion.
 // A linked record is never removed by this module. The operator must review it.
 const REQUESTS = 'account_deletion_requests';
 const LIMIT = 1500;
@@ -99,7 +99,7 @@ function makeWorkflow({db, auth, assertActor, serverTimestamp}) {
     if (state.status === 'awaiting_notice' || state.status === 'completed') return {status:state.status};
     if (!['in_review','processing'].includes(state.status)) throw error(409,'Ξεκινήστε πρώτα την εξέταση.');
     const existingAuth = await authRecord(auth,uid);
-    if (state.status === 'in_review' && existingAuth && norm(existingAuth.email) !== norm(state.email)) {
+    if (existingAuth && norm(existingAuth.email) !== norm(state.email)) {
       throw error(409,'Το email του λογαριασμού άλλαξε. Απαιτείται επιβεβαίωση ταυτότητας.');
     }
     const prepared = await db.runTransaction(async tx => {
@@ -119,6 +119,63 @@ function makeWorkflow({db, auth, assertActor, serverTimestamp}) {
       return 'processing';
     });
     if (prepared !== 'processing') return {status:prepared};
+    return finish(uid,actorUid);
+  }
+  // Direct admin removal is not a user request. A pending user request must
+  // follow its own review/notice workflow; never overwrite it.
+  async function deleteDirect(uid,actorUid) {
+    checkTarget(uid,actorUid);
+    await db.runTransaction(tx=>assertActor(tx,actorUid));
+    const existingAuth = await authRecord(auth,uid);
+    const prepared = await db.runTransaction(async tx=>{
+      await assertActor(tx,actorUid);
+      const existing = await tx.get(ref(uid));
+      if (existing.exists) {
+        const state = existing.data();
+        if (state.source !== 'admin_direct' || !['processing','completed'].includes(state.status))
+          throw error(409,'Υπάρχει αίτημα διαγραφής. Χρησιμοποιήστε την αντίστοιχη διαδικασία.');
+        if (state.status === 'completed') {
+          const records = await Promise.all([profileRef(uid),db.collection('deviceTokens').doc(uid),db.collection('user_presence').doc(uid)].map(r=>tx.get(r)));
+          if (existingAuth || records.some(r=>r.exists)) throw error(409,'Βρέθηκαν ξανά στοιχεία λογαριασμού. Απαιτείται έλεγχος.');
+        }
+        return state.status;
+      }
+      const profile = await tx.get(profileRef(uid));
+      const tokens = db.collection('deviceTokens').doc(uid);
+      const presence = db.collection('user_presence').doc(uid);
+      const disposable = await Promise.all([tokens,presence].map(r=>tx.get(r)));
+      if (!profile.exists && !existingAuth && !disposable.some(r=>r.exists)) throw error(404,'Ο λογαριασμός δεν βρέθηκε.');
+      const data = profile.data() || {};
+      const email = existingAuth ? (existingAuth.email || '') : (typeof data.email === 'string' ? data.email : '');
+      const plan = await scan(tx,db,uid,data,email);
+      if (Object.keys(plan.blocks).length) throw error(409,'Υπάρχουν συνδεδεμένα δεδομένα ή μητρώο αθλητή. Δεν έγινε διαγραφή.');
+      for (const link of plan.links) tx.update(link.ref,link.update);
+      tx.delete(profileRef(uid));
+      tx.delete(tokens);
+      tx.delete(presence);
+      tx.set(ref(uid),{status:'processing',source:'admin_direct',email,createdAt:serverTimestamp(),
+        processingAt:serverTimestamp(),recordedBy:actorUid,checkNames:identifiers(uid,data,email).names});
+      return 'processing';
+    });
+    if (prepared !== 'processing') return {status:prepared};
+    return finish(uid,actorUid);
+  }
+  async function finish(uid,actorUid) {
+    // Reauthorize and recheck before retrying an Auth deletion. The rules
+    // must already enforce the processing tombstone against stale clients.
+    const state = await db.runTransaction(async tx=>{
+      const request = await getRequest(tx,uid,actorUid);
+      if (['awaiting_notice','completed'].includes(request.status)) return request;
+      if (request.status !== 'processing') throw error(409,'Μη αναμενόμενη κατάσταση.');
+      const records = await Promise.all([profileRef(uid),db.collection('deviceTokens').doc(uid),db.collection('user_presence').doc(uid)].map(r=>tx.get(r)));
+      if (records.some(r=>r.exists)) throw error(409,'Βρέθηκαν ξανά στοιχεία λογαριασμού. Απαιτείται έλεγχος.');
+      const plan = await scan(tx,db,uid,{fullName:request.checkNames?.[0],firstName:request.checkNames?.[1]},request.email);
+      if (Object.keys(plan.blocks).length || plan.links.length) throw error(409,'Βρέθηκαν νέες συνδέσεις. Απαιτείται έλεγχος.');
+      return request;
+    });
+    if (state.status !== 'processing') return {status:state.status};
+    const currentAuth = await authRecord(auth,uid);
+    if (currentAuth && norm(currentAuth.email) !== norm(state.email)) throw error(409,'Το email του λογαριασμού άλλαξε. Απαιτείται έλεγχος.');
     try { await auth.deleteUser(uid); }
     catch (e) { if (e.code !== 'auth/user-not-found') throw error(503,'Το προφίλ αφαιρέθηκε, η διαγραφή σύνδεσης εκκρεμεί. Επαναλάβετε με το ίδιο αίτημα.'); }
     if (await authRecord(auth,uid)) throw error(503,'Η διαγραφή σύνδεσης δεν επιβεβαιώθηκε.');
@@ -132,6 +189,11 @@ function makeWorkflow({db, auth, assertActor, serverTimestamp}) {
       const plan = await scan(tx,db,uid,{fullName:request.checkNames?.[0],
         firstName:request.checkNames?.[1]},request.email);
       if (Object.keys(plan.blocks).length || plan.links.length) throw error(409,'Βρέθηκαν νέες συνδέσεις. Απαιτείται έλεγχος.');
+      if (request.source === 'admin_direct') {
+        tx.set(ref(uid),{status:'completed',source:'admin_direct',createdAt:request.createdAt,
+          completedAt:serverTimestamp(),completedBy:actorUid});
+        return {status:'completed'};
+      }
       tx.update(ref(uid),{status:'awaiting_notice',deletedAt:serverTimestamp()});
       return {status:'awaiting_notice'};
     });
@@ -169,6 +231,6 @@ function makeWorkflow({db, auth, assertActor, serverTimestamp}) {
       return {status:'pending'};
     });
   }
-  return {inspect,execute,confirmNotice,registerExternal};
+  return {inspect,execute,deleteDirect,confirmNotice,registerExternal};
 }
 module.exports = {makeWorkflow, matches, parentLinkPlan};
