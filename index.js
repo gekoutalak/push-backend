@@ -662,6 +662,13 @@ async function requireAdmin(
 // ΏθΦΦ SEND PUSH BY ROLE / CATEGORY
 // ============================================================
 
+// 8B.3c: deliberately hard-disabled until linked rules and deletion are ready.
+const LINKED_ATHLETE_PUSH_ENABLED = false;
+function linkedPushResolver() {
+    const {makePushResolver} = require('./athlete_push_identity.cjs');
+    return makePushResolver({db,auth:admin.auth(),approvedRole:approvedRecordRole});
+}
+
 app.post(
     "/send-notification",
     requireStaff,
@@ -778,23 +785,19 @@ app.post(
                 const tokenData =
                     tokenDoc.data() || {};
 
-                const userDoc =
-                    await usersRef
-                        .doc(userId)
-                        .get();
-
-                if (!userDoc.exists) {
-                    continue;
+                let userData;
+                if (LINKED_ATHLETE_PUSH_ENABLED) {
+                    const recipient = await linkedPushResolver().forLogin(userId);
+                    if (!recipient) continue;
+                    userData = recipient.data;
+                } else {
+                    const userDoc = await usersRef.doc(userId).get();
+                    if (!userDoc.exists) continue;
+                    userData = userDoc.data() || {};
                 }
-
-                const userData =
-                    userDoc.data() || {};
-
-                const normalizedUserRole =
-                    normalizeRole(
-                        userData.normalizedRole ||
-                        userData.role
-                    );
+                const normalizedUserRole = LINKED_ATHLETE_PUSH_ENABLED
+                    ? approvedRecordRole(userData)
+                    : normalizeRole(userData.normalizedRole || userData.role);
 
                 if (
                     !normalizedRoles.includes(
@@ -997,35 +1000,28 @@ app.post(
 
             const errors = [];
 
+            const resolvedLogins = new Set();
+
             for (
                 const userId
                 of uniqueUserIds
             ) {
-                const userDoc =
-                    await db
-                        .collection("users")
-                        .doc(userId)
-                        .get();
-
-                if (!userDoc.exists) {
-                    errors.push({
-                        userId,
-                        error:
-                            "╬Φ╬╡╬╜ ╬▓╧Β╬φ╬╕╬╖╬║╬╡ user document.",
-                    });
-
-                    continue;
+                let loginUid = userId;
+                if (LINKED_ATHLETE_PUSH_ENABLED) {
+                    const recipient = await linkedPushResolver().forRecipient(userId);
+                    if (!recipient) continue;
+                    loginUid = recipient.uid;
+                    if (resolvedLogins.has(loginUid)) continue;
+                    resolvedLogins.add(loginUid);
+                } else {
+                    const userDoc = await db.collection("users").doc(userId).get();
+                    if (!userDoc.exists) {
+                        errors.push({userId,error:"User document not found."});
+                        continue;
+                    }
                 }
-
                 matchedUsers++;
-
-                const tokenDoc =
-                    await db
-                        .collection(
-                            "deviceTokens"
-                        )
-                        .doc(userId)
-                        .get();
+                const tokenDoc = await db.collection("deviceTokens").doc(loginUid).get();
 
                 if (!tokenDoc.exists) {
                     continue;
@@ -1236,6 +1232,18 @@ function sendDeletionError(res, error) {
     return res.status(error.httpStatus || 500).json({success:false,
         error:error.httpStatus ? error.message : 'Η διαγραφή δεν επιβεβαιώθηκε. Ελέγξτε την κατάσταση πριν επαναλάβετε.'});
 }
+// Production identity writes remain hard-disabled until coordinated rollout.
+const ATHLETE_PRODUCTION_WRITES_ENABLED = false;
+async function productionAthleteRequest(kind,req,res){
+    const {makeProductionHandler}=require('./athlete_production_api.cjs');
+    const handler=makeProductionHandler({enabled:ATHLETE_PRODUCTION_WRITES_ENABLED,
+        projectId:serviceAccount.project_id,db,auth:admin.auth(),
+        Timestamp:admin.firestore.Timestamp,
+        serverTimestamp:()=>admin.firestore.FieldValue.serverTimestamp()});
+    return handler(kind,req,res);
+}
+app.post('/athlete-approval', (req,res)=>productionAthleteRequest('approval',req,res));
+app.post('/academy-roster', (req,res)=>productionAthleteRequest('academy',req,res));
 app.post('/delete-schedule', requireStaff, async (req, res) => {
     const collection = req.body?.collection;
     const records = req.body?.records;

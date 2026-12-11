@@ -1,6 +1,7 @@
 'use strict';
 // Shared guard for account requests and direct administrator deletion.
-// A linked record is never removed by this module. The operator must review it.
+// An independent athlete login may be detached. Roster and historical records
+// remain protected; any unexpected reference requires manual review.
 const REQUESTS = 'account_deletion_requests';
 const LIMIT = 1500;
 const COLLECTIONS = ['users','attendance','payments','income','attendance_sessions','trainings',
@@ -39,9 +40,31 @@ function parentLinkPlan(data, uid) {
   }
   return {rest, update};
 }
-async function scan(tx, db, uid, profile, email) {
+// Read both mapping collections transactionally, including orphan/conflicting
+// mappings. Never infer a member from a name or from a client-supplied ID.
+async function mappingPlan(tx, db, uid, allowDetach, profileExists) {
+  const [accounts, reverse] = await Promise.all(['athlete_accounts','athlete_account_links'].map(name=>tx.get(db.collection(name).limit(LIMIT+1))));
+  if (accounts.docs.length > LIMIT || reverse.docs.length > LIMIT) throw error(409,'Υπέρβαση ορίου συνδέσεων. Απαιτείται χειροκίνητος έλεγχος.');
+  const a = accounts.docs.find(doc=>doc.id===uid);
+  const ids = {uid,email:'',names:[]};
+  const referenced = [...accounts.docs,...reverse.docs].filter(doc=>doc.id===uid || matches(doc.data(),ids));
+  if (!a) return {detach:[],blocked:referenced.length>0};
+  const member = a.data().athleteId;
+  if (!allowDetach || profileExists || typeof member!=='string' || !/^[A-Za-z0-9_-]{1,128}$/.test(member) || member===uid) return {detach:[],blocked:true};
+  const b = reverse.docs.find(doc=>doc.id===member);
+  const roster = await tx.get(db.collection('users').doc(member));
+  const d = roster.data() || {};
+  if (!b || b.data().uid!==uid || Object.keys(b.data()).some(k=>k!=='uid') || a.data().status!=='active' ||
+      !roster.exists || d.recordType!=='athlete_roster' || d.normalizedRole!=='athlete' || !['athlete','Αθλητής','Αθλήτρια'].includes(d.role) ||
+      accounts.docs.some(doc=>doc.id!==uid && doc.data().athleteId===member) ||
+      referenced.some(doc=>doc.ref.path!==a.ref.path && doc.ref.path!==b.ref.path)) return {detach:[],blocked:true};
+  return {detach:[a.ref,b.ref],blocked:false};
+}
+async function scan(tx, db, uid, profile, email, {allowDetach=false,profileExists=false}={}) {
   const ids = identifiers(uid, profile, email);
   const blocks = {}, links = [];
+  const mapping = await mappingPlan(tx,db,uid,allowDetach,profileExists);
+  if (mapping.blocked) blocks.athlete_identity = 1;
   // An athlete profile is also the club roster, even without historical rows.
   if (['Αθλητής','Αθλήτρια','athlete'].includes(profile.role) || profile.normalizedRole === 'athlete') blocks.athlete_roster = 1;
   const queries = COLLECTIONS.map(name => [name, db.collection(name)]);
@@ -61,7 +84,8 @@ async function scan(tx, db, uid, profile, email) {
     }
   }
   if (links.length > 440) throw error(409,'Πάρα πολλές συνδέσεις. Απαιτείται χειροκίνητος έλεγχος.');
-  return {blocks, links};
+  if (mapping.detach.length && links.length) blocks.athlete_identity = 1;
+  return {blocks, links, detach:mapping.detach};
 }
 function checkTarget(uid, actorUid) {
   if (typeof uid !== 'string' || !uid || uid.length > 128 || /[/\u0000-\u001f]/.test(uid) || uid === '.' || uid === '..' || uid === actorUid) {
@@ -88,7 +112,7 @@ function makeWorkflow({db, auth, assertActor, serverTimestamp}) {
       if (locked.has(request.status)) return {status:request.status, blocks:{}, parentLinks:0};
       if(request.status !== 'in_review') throw error(409,'Ξεκινήστε πρώτα την εξέταση.');
       const profile = await tx.get(profileRef(uid));
-      const plan = await scan(tx,db,uid,profile.data() || {},request.email);
+      const plan = await scan(tx,db,uid,profile.data() || {},request.email,{allowDetach:true,profileExists:profile.exists});
       return {status:request.status, blocks:plan.blocks,parentLinks:plan.links.length};
     });
   }
@@ -108,9 +132,10 @@ function makeWorkflow({db, auth, assertActor, serverTimestamp}) {
       if (request.status === 'processing') return 'processing';
       if(request.status !== 'in_review' || request.email !== state.email) throw error(409,'Το αίτημα άλλαξε.');
       const profile = await tx.get(profileRef(uid));
-      const plan = await scan(tx,db,uid,profile.data() || {},request.email);
+      const plan = await scan(tx,db,uid,profile.data() || {},request.email,{allowDetach:true,profileExists:profile.exists});
       if (Object.keys(plan.blocks).length) throw error(409,'Υπάρχουν συνδεδεμένα δεδομένα. Δεν έγινε διαγραφή. Απαιτείται ειδικός χειρισμός.');
       for (const link of plan.links) tx.update(link.ref,link.update);
+      for (const mapping of plan.detach) tx.delete(mapping);
       tx.delete(profileRef(uid));
       tx.delete(db.collection('deviceTokens').doc(uid));
       tx.delete(db.collection('user_presence').doc(uid));
@@ -136,20 +161,21 @@ function makeWorkflow({db, auth, assertActor, serverTimestamp}) {
           throw error(409,'Υπάρχει αίτημα διαγραφής. Χρησιμοποιήστε την αντίστοιχη διαδικασία.');
         if (state.status === 'completed') {
           const records = await Promise.all([profileRef(uid),db.collection('deviceTokens').doc(uid),db.collection('user_presence').doc(uid)].map(r=>tx.get(r)));
-          if (existingAuth || records.some(r=>r.exists)) throw error(409,'Βρέθηκαν ξανά στοιχεία λογαριασμού. Απαιτείται έλεγχος.');
+          if (existingAuth || records.some(r=>r.exists) || (await mappingPlan(tx,db,uid,false,false)).blocked) throw error(409,'Βρέθηκαν ξανά στοιχεία λογαριασμού. Απαιτείται έλεγχος.');
         }
         return state.status;
       }
       const profile = await tx.get(profileRef(uid));
       const tokens = db.collection('deviceTokens').doc(uid);
       const presence = db.collection('user_presence').doc(uid);
-      const disposable = await Promise.all([tokens,presence].map(r=>tx.get(r)));
+      const disposable = await Promise.all([tokens,presence,db.collection('athlete_accounts').doc(uid)].map(r=>tx.get(r)));
       if (!profile.exists && !existingAuth && !disposable.some(r=>r.exists)) throw error(404,'Ο λογαριασμός δεν βρέθηκε.');
       const data = profile.data() || {};
       const email = existingAuth ? (existingAuth.email || '') : (typeof data.email === 'string' ? data.email : '');
-      const plan = await scan(tx,db,uid,data,email);
+      const plan = await scan(tx,db,uid,data,email,{allowDetach:true,profileExists:profile.exists});
       if (Object.keys(plan.blocks).length) throw error(409,'Υπάρχουν συνδεδεμένα δεδομένα ή μητρώο αθλητή. Δεν έγινε διαγραφή.');
       for (const link of plan.links) tx.update(link.ref,link.update);
+      for (const mapping of plan.detach) tx.delete(mapping);
       tx.delete(profileRef(uid));
       tx.delete(tokens);
       tx.delete(presence);

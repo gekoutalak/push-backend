@@ -45,3 +45,56 @@ test('changed email blocks destructive action',async()=>{const h=fixture();h.aut
 test('external verified request can be entered, duplicates are idempotent',async()=>{const h=fixture();h.data.delete('account_deletion_requests/target');await reject(h.flow.registerExternal('target','admin','other@example.test'),409);await reject(h.flow.registerExternal('target','child','target@example.test'),403);assert.deepEqual(await h.flow.registerExternal('target','admin','target@example.test'),{status:'pending'});assert.equal(h.data.get('account_deletion_requests/target').source,'verified_external');assert.deepEqual(await h.flow.registerExternal('target','admin','target@example.test'),{status:'pending'});});
 test('server rescan blocks notice if linked data reappears',async()=>{const h=fixture();await h.flow.execute('target','admin');h.data.set('audit_logs/new',{before:{email:'target@example.test'}});await reject(h.flow.confirmNotice('target','admin'),409);assert.equal(h.data.get('account_deletion_requests/target').status,'awaiting_notice');});
 test('unknown nested data detects long uid in text and email',()=>{assert.equal(matches({x:['record abcdefghijklmnopqrst text']},{uid:'abcdefghijklmnopqrst',email:'',names:[]}),true);assert.equal(matches({x:'Name <TEST@EXAMPLE.TEST>'},{uid:'abc',email:'test@example.test',names:[]}),true);});
+
+function linkedFixture(extra={},opts={}) {
+  const h=fixture({
+    'users/member':{recordType:'athlete_roster',role:'Αθλητής',normalizedRole:'athlete',status:'active',parentIds:['parent']},
+    'users/child':{role:'athlete',parentIds:['different']},
+    'athlete_accounts/target':{athleteId:'member',status:'active'},
+    'athlete_account_links/member':{uid:'target'},
+    'attendance/a':{athleteId:'member'},'payments/p':{athleteId:'member',amount:20},
+    'matches/m':{participantIds:['member']},'trainings/t':{eligibleAthleteIds:['member']},
+    ...extra
+  },opts);h.data.delete('users/target');return h;
+}
+const retained=['users/member','attendance/a','payments/p','matches/m','trainings/t'];
+test('linked request removes login and mappings, never member history',async()=>{
+  const h=linkedFixture();const before=retained.map(k=>h.data.get(k));
+  assert.deepEqual((await h.flow.inspect('target','admin')).blocks,{});
+  assert.equal(h.data.has('athlete_accounts/target'),true);
+  assert.deepEqual(await h.flow.execute('target','admin'),{status:'awaiting_notice'});
+  for(const k of ['athlete_accounts/target','athlete_account_links/member','deviceTokens/target','user_presence/target'])assert.equal(h.data.has(k),false);
+  assert.deepEqual(retained.map(k=>h.data.get(k)),before);assert.equal(h.authData.has('target'),false);
+  assert.deepEqual(await h.flow.confirmNotice('target','admin'),{status:'completed'});
+  assert.equal(h.data.get('account_deletion_requests/target').email,undefined);
+});
+test('direct linked account deletion preserves roster and is idempotent',async()=>{
+  const h=linkedFixture();h.data.delete('account_deletion_requests/target');
+  assert.deepEqual(await h.flow.deleteDirect('target','admin'),{status:'completed'});
+  assert.deepEqual(await h.flow.deleteDirect('target','admin'),{status:'completed'});
+  assert.equal(h.data.has('users/member'),true);assert.equal(h.data.has('athlete_account_links/member'),false);
+});
+test('broken, duplicated, orphan or conflicting mappings cannot be detached',async()=>{
+  for(const mutate of [h=>h.data.delete('athlete_account_links/member'),h=>h.data.delete('athlete_accounts/target'),h=>h.data.set('athlete_accounts/another',{athleteId:'member',status:'active'}),h=>h.data.set('athlete_account_links/other',{uid:'target'}),h=>h.data.set('users/target',{role:'admin'}),h=>h.data.delete('users/member')]){
+    const h=linkedFixture();mutate(h);await reject(h.flow.execute('target','admin'),409);assert.equal(h.authData.has('target'),true);
+  }
+});
+test('references to actual login remain protected even with a valid pair',async()=>{
+  const h=linkedFixture({'audit_logs/login':{entityId:'target',email:'target@example.test'}});
+  await reject(h.flow.execute('target','admin'),409);assert.equal(h.data.has('athlete_accounts/target'),true);
+});
+test('linked partial Auth failure retains lock and safely retries after roster relink',async()=>{
+  const h=linkedFixture({}, {failAuth:true});await reject(h.flow.execute('target','admin'),503);
+  assert.equal(h.data.get('account_deletion_requests/target').status,'processing');assert.equal(h.data.has('athlete_accounts/target'),false);
+  h.data.set('athlete_accounts/newlogin',{athleteId:'member',status:'active'});h.data.set('athlete_account_links/member',{uid:'newlogin'});
+  h.opts.failAuth=false;assert.deepEqual(await h.flow.execute('target','admin'),{status:'awaiting_notice'});
+  assert.deepEqual(await h.flow.confirmNotice('target','admin'),{status:'completed'});assert.equal(h.data.get('athlete_account_links/member').uid,'newlogin');
+});
+test('recreated mapping during processing cannot be silently removed',async()=>{
+  const h=linkedFixture({}, {failAuth:true});await reject(h.flow.execute('target','admin'),503);
+  h.data.set('athlete_accounts/target',{athleteId:'member',status:'active'});h.data.set('athlete_account_links/member',{uid:'target'});h.opts.failAuth=false;
+  await reject(h.flow.execute('target','admin'),409);assert.equal(h.authData.has('target'),true);
+});
+test('linked roster itself remains protected against direct deletion',async()=>{
+  const h=linkedFixture();await reject(h.flow.deleteDirect('member','admin'),409);assert.equal(h.data.has('users/member'),true);
+});
