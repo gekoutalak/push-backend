@@ -7,7 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
 
-function harness({enabled=true,broken=false,disabled=false,locked=false,missing=false,conflict=false}={}) {
+function harness({enabled=true,wrongProject=false,emulator=false,broken=false,disabled=false,locked=false,missing=false,conflict=false}={}) {
   const routes = new Map();
   const sent = [];
   const users = {
@@ -49,9 +49,9 @@ function harness({enabled=true,broken=false,disabled=false,locked=false,missing=
     googleapis: { google: { auth: { JWT: class { async authorize() { return { access_token: 'fake' }; } } } } },
     'node-fetch': async (_url, options) => { sent.push(JSON.parse(options.body).message); return { ok: true, status: 200, json: async () => ({}) }; },
   };
-  vm.runInNewContext(enabled?source.replace('const LINKED_ATHLETE_PUSH_ENABLED = false;','const LINKED_ATHLETE_PUSH_ENABLED = true;'):source, {
+  vm.runInNewContext(source, {
     require: name => { if(name==='./athlete_push_identity.cjs')return require('../athlete_push_identity.cjs'); if (!Object.hasOwn(mocks, name)) throw Error('Unexpected import: ' + name); return mocks[name]; },
-    process: { env: { SERVICE_ACCOUNT_KEY: JSON.stringify({ project_id: 'offline', client_email: 'offline', private_key: 'offline' }) } },
+    process: { env: { SERVICE_ACCOUNT_KEY: JSON.stringify({ project_id: wrongProject?'offline':'apsionikoskarlovasiou-fecff', client_email: 'offline', private_key: 'offline' }), ...(enabled?{IONIKOS_LINKED_IDENTITY_ENABLED:'true'}:{}), ...(emulator?{FIRESTORE_EMULATOR_HOST:'127.0.0.1:8180'}:{}) } },
     console: { log() {}, error() {} },
   });
   async function invoke(url, body, uid) {
@@ -88,4 +88,7 @@ for(const option of ['broken','disabled','locked','missing','conflict'])test('li
  assert.deepEqual(ids(await specific(harness({[option]:true}),['roster','login'])),[]);
 });
 test('linked mode keeps parent and legacy category targeting',async()=>{assert.deepEqual(ids(await broad(harness(),['Αθλητής','Γονέας'],['Κ16'])),['parent-android','u16-android']);});
-test('staged default does not send linked login notifications',async()=>{const r=await specific(harness({enabled:false}),['login']);assert.deepEqual(ids(r),[]);});
+test('missing release flag does not send linked login notifications',async()=>{const r=await specific(harness({enabled:false}),['login']);assert.deepEqual(ids(r),[]);});
+
+test('wrong project cannot enable linked push',async()=>{assert.deepEqual(ids(await specific(harness({wrongProject:true}),['login'])),[]);});
+test('emulator cannot enable production linked push',async()=>{assert.deepEqual(ids(await specific(harness({emulator:true}),['login'])),[]);});

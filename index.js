@@ -663,7 +663,12 @@ async function requireAdmin(
 // ============================================================
 
 // 8B.3c: deliberately hard-disabled until linked rules and deletion are ready.
-const LINKED_ATHLETE_PUSH_ENABLED = false;
+// One explicit Render setting enables the two coordinated identity paths.
+// A missing setting, wrong project, or emulator leaves them disabled.
+const LINKED_ATHLETE_PUSH_ENABLED =
+    serviceAccount.project_id === 'apsionikoskarlovasiou-fecff' &&
+    process.env.IONIKOS_LINKED_IDENTITY_ENABLED === 'true' &&
+    !process.env.FIRESTORE_EMULATOR_HOST && !process.env.FIREBASE_AUTH_EMULATOR_HOST;
 function linkedPushResolver() {
     const {makePushResolver} = require('./athlete_push_identity.cjs');
     return makePushResolver({db,auth:admin.auth(),approvedRole:approvedRecordRole});
@@ -1232,8 +1237,8 @@ function sendDeletionError(res, error) {
     return res.status(error.httpStatus || 500).json({success:false,
         error:error.httpStatus ? error.message : 'Η διαγραφή δεν επιβεβαιώθηκε. Ελέγξτε την κατάσταση πριν επαναλάβετε.'});
 }
-// Production identity writes remain hard-disabled until coordinated rollout.
-const ATHLETE_PRODUCTION_WRITES_ENABLED = false;
+// Production identity writes share the explicit release gate with linked push.
+const ATHLETE_PRODUCTION_WRITES_ENABLED = LINKED_ATHLETE_PUSH_ENABLED;
 async function productionAthleteRequest(kind,req,res){
     const {makeProductionHandler}=require('./athlete_production_api.cjs');
     const handler=makeProductionHandler({enabled:ATHLETE_PRODUCTION_WRITES_ENABLED,
